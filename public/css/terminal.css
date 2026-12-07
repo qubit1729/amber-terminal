@@ -585,3 +585,8 @@ table.t td.wrap {
   border-color: var(--amber-dim);
 }
 
+
+/* Named portfolio and watchlist controls. */
+.wform select{background:#171717;color:var(--amber,#ffa028);border:1px solid var(--line,#444);padding:4px;font:inherit;max-width:240px}
+.wform [data-editor] form{flex-wrap:wrap}
+.wform [data-error]{color:var(--down,#ef6974)}

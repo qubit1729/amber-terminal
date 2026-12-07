@@ -1,7 +1,7 @@
 import { api, esc, num } from "../api.js";
 import { table, html, tabs, sect } from "../ui.js";
 import { toSecurity } from "../securities.js";
-import { DEFAULT_WATCH } from "./workspace.js";
+import { loadLists, chooseList, listSelect, listCommand } from "../named-lists.js";
 export const COLORS = { Leading: "#40d889", Weakening: "#ebc34d", Lagging: "#ef6974", Improving: "#7f9cff", Neutral: "#aaaaaa" };
 import { sortableTable } from "../sortable-table.js";
 export { sortedRows, nextSort } from "../sortable-table.js";
@@ -14,6 +14,7 @@ export function parseArgs(args) {
     const s = a.toUpperCase();
     if (["SECTORS", "LARGE", "W", "CUSTOM", "WEI", "PORT"].includes(s)) out.mode = s;
     else if (["WEEKLY", "DAILY"].includes(s)) out.tf = s;
+    else if (s.startsWith("LIST=")) out.list = decodeURIComponent(a.slice(5));
     else if (s.startsWith("BENCH=")) out.benchmark = s.slice(6);
     else if (s.startsWith("TAIL=")) out.tails = s.slice(5);
     else { out.symbols = [out.symbols, s].filter(Boolean).join(","); out.mode = "CUSTOM"; }
@@ -26,7 +27,7 @@ export function portfolioSymbols(holdings) {
   return [...new Set(holdings.filter(h => h && Number.isFinite(Number(h.shares)) && Number(h.shares) !== 0)
     .map(h => toSecurity(String(h.sec || "").trim().toUpperCase().split(/\s+/).filter(Boolean))?.id).filter(Boolean))];
 }
-const command = o => `RRG ${o.mode} ${o.tf} BENCH=${o.benchmark} TAIL=${o.tails}${o.mode === "CUSTOM" ? ` ${o.symbols || ""}` : ""}`;
+export const command = o => `RRG ${o.mode} ${o.tf} BENCH=${o.benchmark} TAIL=${o.tails}${["W", "PORT"].includes(o.mode) && o.list ? ` LIST=${encodeURIComponent(o.list)}` : ""}${o.mode === "CUSTOM" ? ` ${o.symbols || ""}` : ""}`;
 export function svgPlot(rows) {
   const valid = rows.filter(r => !r.error);
   const points = valid.flatMap(r => r.tail);
@@ -49,27 +50,44 @@ export default [{
   source: "Existing chart providers (Yahoo Finance / Nasdaq); price closes; documented RRG approximation",
   async render(ctx) {
     const o = parseArgs(ctx.args);
-    if (o.mode === "PORT") {
-      const state = await api.get("/api/state");
-      if (!ctx.live()) return;
-      const symbols = portfolioSymbols(state.amberPort);
-      if (!symbols.length) throw new Error("Your PORT portfolio has no open positions. Add or import holdings in PORT first.");
-      o.symbols = symbols.join(",");
-    }
-    if (o.mode === "W") {
-      const state = await api.get("/api/state");
-      if (!ctx.live()) return;
-      o.symbols = (state.amberWatch || DEFAULT_WATCH).map(code => toSecurity(String(code).toUpperCase().split(/\s+/))?.id).filter(Boolean).join(",");
-    }
-    const d = await api.fn("rrg", o);
+    const kind = o.mode === "PORT" ? "portfolio" : o.mode === "W" ? "watchlist" : null;
+    const catalog = kind ? await loadLists(kind) : null;
     if (!ctx.live()) return;
+    let selected = catalog ? chooseList(catalog, o.list) : null;
     ctx.el.innerHTML = "";
+    if (catalog) {
+      if (!selected) {
+        ctx.el.append(html('<p class="err">The previously selected list was deleted. Choose a list below.</p>'));
+        ctx.el.append(listSelect(catalog, "", id => ctx.go(command({ ...o, list: id }))));
+        const fallback = html('<button>Open default list</button>');
+        fallback.onclick = () => ctx.go(command({ ...o, list: catalog.defaultId })); ctx.el.append(fallback);
+        return;
+      }
+      o.list = selected.id;
+      ctx.setTitle(selected.name);
+    }
     ctx.setCmd(command(o));
-    ctx.el.append(tabs(["SECTORS", "LARGE", "WEI", "W", "PORT"], o.mode, mode => ctx.go(command({ ...o, mode }))));
+    ctx.el.append(tabs(["SECTORS", "LARGE", "WEI", "W", "PORT"], o.mode, mode => ctx.go(command({ ...o, mode, list: mode === o.mode ? o.list : undefined }))));
+    if (catalog) {
+      const picker = html(`<div class="wform" style="margin:8px 0"><b>${kind === "portfolio" ? "Portfolio" : "Watchlist"}</b> <span></span><button>Manage lists</button></div>`);
+      picker.querySelector("span").append(listSelect(catalog, selected.id, id => ctx.go(command({ ...o, list: id }))));
+      picker.querySelector("button").onclick = () => ctx.go(listCommand(o.mode, selected.id));
+      ctx.el.append(picker);
+    }
     ctx.el.append(tabs(["WEEKLY", "DAILY"], o.tf, tf => ctx.go(command({ ...o, tf }))));
     const form = html(`<form class="rrg-controls" style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><label>Benchmark <input name="benchmark" value="${esc(o.benchmark)}" size="9" required></label><label>Tail periods <input name="tails" type="number" min="1" max="52" value="${esc(o.tails)}" style="width:55px" required></label><label>Custom symbols <input name="symbols" placeholder="AMAT,SAP.DE,OMV.VI" value="${esc(o.mode === "CUSTOM" ? o.symbols : "")}" size="27"></label><button class="tab">Apply</button></form>`);
     form.onsubmit = e => { e.preventDefault(); const f = new FormData(form); const symbols = String(f.get("symbols")).trim().replace(/\s+/g, ""); ctx.go(command({ ...o, benchmark: String(f.get("benchmark")).trim().toUpperCase(), tails: f.get("tails"), ...(symbols ? { mode: "CUSTOM", symbols } : {}) })); };
     ctx.el.append(form);
+    if (selected && !selected.items.length) {
+      ctx.el.append(html('<p class="hint">This list is empty. Use Manage lists to add or import securities.</p>'));
+      return;
+    }
+    const loading = html('<p role="status">Loading prices for the selected universe…</p>'); ctx.el.append(loading);
+    let d;
+    try { d = await api.fn("rrg", o); }
+    catch (err) { if (ctx.live()) { loading.remove(); const message = html('<p class="err" role="alert"></p>'); message.textContent = err.message; ctx.el.append(message); } return; }
+    if (!ctx.live()) return;
+    loading.remove();
     const good = d.rows.filter(r => !r.error), errors = d.rows.filter(r => r.error);
     const counts = Object.keys(COLORS).map(k => `${k} ${good.filter(r => r.quadrant === k).length}`).join(" · ");
     ctx.el.append(html(`<div class="hint">${good.length}/${d.rows.length} against ${esc(d.benchmark)}, ${d.tf.toLowerCase()}; up to ${d.tails} steps. ${esc(counts)}. Large dot = latest; click a security for its chart. Click a column heading to sort; click again to reverse.</div>`));
@@ -90,7 +108,7 @@ export default [{
     if (errors.length) ctx.el.append(sect("Unavailable securities"), table(errors, [{ key:"symbol", label:"Ticker", left:true }, { key:"error", label:"Reason", left:true, wrap:true }]));
     const notes = [...new Set([...d.benchmarkNotes, ...d.rows.flatMap(r => r.notes || [])])];
     if (notes.length) ctx.el.append(html(`<p class="hint">${notes.map(esc).join(" · ")}</p>`));
-    ctx.el.append(html(`<details class="para"><summary>Method and interpretation (RRG approximation)</summary><p>RS = security close / benchmark close, matched by date. RS-Ratio = 100 × SMA(RS, S) / SMA(SMA(RS, S), B). RS-Momentum = 100 × RS-Ratio / RS-Ratio L periods earlier. Weekly S=10, B=26, L=10; daily S=50, B=130, L=50. Levy RSL = close / SMA(close, 27 weekly or 135 daily periods); this ranks absolute strength, not relative strength against the benchmark.</p><p>Above 100: relatively strong / gaining relative momentum. On either 100 axis: Neutral. Missing sessions are never filled. Weekly uses the last benchmark session of each week, including the current partial week. A gap interrupts the tail. STALE rows end before the latest benchmark period; inspect dates before comparing. *Current means the same date as the benchmark, not a guarantee of fresh or final data. Providers may send today's unfinished bar. Price return only; no dividend or currency conversion. Use compatible currencies for cross-market comparisons. These are documented approximations, not proprietary JdK values.</p><p>Commands: RRG · RRG WEI · RRG LARGE DAILY · RRG W · RRG PORT · RRG CUSTOM WEEKLY BENCH=SPY TAIL=8 AMAT,SAP.DE,OMV.VI</p></details>`));
+    ctx.el.append(html(`<details class="para"><summary>Method and interpretation (RRG approximation)</summary><p>RS = security close / benchmark close, matched by date. RS-Ratio = 100 × SMA(RS, S) / SMA(SMA(RS, S), B). RS-Momentum = 100 × RS-Ratio / RS-Ratio L periods earlier. Weekly S=10, B=26, L=10; daily S=50, B=130, L=50. Levy RSL = close / SMA(close, 27 weekly or 135 daily periods); this ranks absolute strength, not relative strength against the benchmark.</p><p>Above 100: relatively strong / gaining relative momentum. On either 100 axis: Neutral. Missing sessions are never filled. Weekly uses the last benchmark session of each week, including the current partial week. A gap interrupts the tail. STALE rows end before the latest benchmark period; inspect dates before comparing. *Current means the same date as the benchmark, not a guarantee of fresh or final data. Providers may send today's unfinished bar. Price return only; no dividend or currency conversion. Use compatible currencies for cross-market comparisons. These are documented approximations, not proprietary JdK values.</p><p>Commands: RRG · RRG WEI · RRG LARGE DAILY · RRG W LIST=&lt;id&gt; · RRG PORT LIST=&lt;id&gt; · RRG CUSTOM WEEKLY BENCH=SPY TAIL=8 AMAT,SAP.DE,OMV.VI</p></details>`));
     ctx.setSource(d.source);
   }
 }];

@@ -13,6 +13,7 @@ import { relaunchForProxy } from "../lib/proxy.js";
 import * as data from "../lib/providers.js";
 import * as info from "../lib/market-info.js";
 import * as store from "../lib/store.js";
+import { catalog as listCatalog, selectList } from "../lib/lists.js";
 import * as bbg from "../lib/bloomberg-fields.js";
 import { INDICES, GENERICS } from "../public/js/securities.js";
 import { parseTf, isIntraday } from "../public/lib/series.js";
@@ -894,6 +895,7 @@ const TOOLS = {
     schema: () => ({
       type: "object",
       properties: {
+        portfolio_id: { type: "string", description: "Saved portfolio ID; omit for the default. The response lists all portfolios with IDs." },
         with_prices: {
           type: "boolean",
           description:
@@ -903,17 +905,16 @@ const TOOLS = {
     }),
     async run(a) {
       const st = store.read("state", {}) || {};
-      const lists =
-        st.amberWatch?.lists && typeof st.amberWatch.lists === "object"
-          ? st.amberWatch.lists
-          : {};
-      const holdings = Array.isArray(st.amberPort)
-        ? st.amberPort
-        : Array.isArray(st.amberPort?.holdings)
-          ? st.amberPort.holdings
-          : [];
+      const watchCatalog = listCatalog("watchlist", st);
+      const portfolioCatalog = listCatalog("portfolio", st);
+      const selected = selectList("portfolio", a.portfolio_id, st);
+      const lists = st.amberWatch || st.amberWatchlists
+        ? Object.fromEntries(Object.entries(watchCatalog.lists).map(([id,l]) => [id, l.items])) : {};
+      const holdings = selected.items;
       const prices = a.with_prices !== false;
-      const out = { watchlists: {}, notes: [] };
+      const out = { watchlists: {}, notes: [], selectedPortfolio: { id: selected.id, name: selected.name },
+        portfolios: Object.entries(portfolioCatalog.lists).map(([id,l]) => ({ id, name: l.name, holdings: l.items })),
+        watchlistCatalog: Object.entries(watchCatalog.lists).map(([id,l]) => ({ id, name: l.name })) };
       for (const [name, items] of Object.entries(lists))
         out.watchlists[name] = (Array.isArray(items) ? items : [])
           .map((x) =>
@@ -952,7 +953,7 @@ const TOOLS = {
         out.portfolio = await (
           await loadFn("eq-port")
         )
-          .default({})
+          .default({ list: selected.id })
           .catch((e) => {
             out.notes.push(
               `The portfolio couldn't be valued just now: ${e.message}`,

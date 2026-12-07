@@ -2,6 +2,8 @@
 // The list lives in the server state (GET/PUT /api/state, key amberWatch); alerts use the engine in lib/alerts.js.
 import { api, esc, px, pct, chg, cls } from "../api.js";
 import { table, sect, html } from "../ui.js";
+import { listArgs, listCommand, loadLists, chooseList, changeList, listManager } from "../named-lists.js";
+import { csvRows } from "./equity.js";
 import { toSecurity, bbgCode, yahooSymbol, lookupList } from "../securities.js";
 
 export const DEFAULT_WATCH = [
@@ -14,6 +16,15 @@ export const DEFAULT_WATCH = [
   "GC1 COMDTY",
   "EURUSD CURNCY",
 ];
+export function watchCsv(text) {
+  const rows = csvRows(text).filter(r => r.some(Boolean));
+  if (!rows.length) throw new Error("The CSV is empty");
+  const col = rows[0].findIndex(x => /^(symbol|ticker|security|code)$/i.test(x));
+  if (col < 0 && rows.some(r => r.length !== 1)) throw new Error("Use a Symbol, Ticker or Security column");
+  const values = (col < 0 ? rows : rows.slice(1)).map(r => r[col < 0 ? 0 : col]).filter(Boolean);
+  if (!values.length) throw new Error("The CSV contains no securities");
+  return [...new Set(values)];
+}
 const DEFAULT_NAMES = {
   "AAPL US EQUITY": "Apple Inc.",
   "NVDA US EQUITY": "NVIDIA Corporation",
@@ -123,19 +134,11 @@ const spark = (vals) => {
   return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline fill="none" style="stroke:var(${vals.at(-1) >= vals[0] ? "--up" : "--down"})" stroke-width="1.2" points="${pts}"/></svg>`;
 };
 
-async function loadWatch() {
-  const st = await api.get("/api/state").catch(() => null);
-  const w = st?.amberWatch || {};
-  return {
-    lists: w.lists || {},
-    list: Array.isArray(w.lists?.MAIN) ? w.lists.MAIN : DEFAULT_WATCH.slice(),
-    names: { ...DEFAULT_NAMES, ...(w.names || {}) },
-  };
+async function saveWatch(s) {
+  const d = await changeList("watchlist", { action: "items", id: s.id, revision: s.revision, items: s.list, names: s.names });
+  s.revision = d.lists[s.id].revision;
+  if (s.selected) s.selected.revision = s.revision;
 }
-const saveWatch = (s) =>
-  api.put("/api/state", {
-    amberWatch: { lists: { ...s.lists, MAIN: s.list }, names: s.names },
-  });
 
 // A company's name for a new row, from the same search the command line's lookup uses.
 async function nameFor(code) {
@@ -254,40 +257,48 @@ export default [
     source:
       "Yahoo Finance prices (some exchanges delayed 15 minutes), crypto live from Binance. Your list is saved on this computer",
     async render(ctx) {
-      const st = await loadWatch();
-      if (ctx.args.length) {
-        const r = editWatch(st.list, ctx.args[0], ctx.args.slice(1));
+      const parsed = listArgs(ctx.args);
+      const catalog = await loadLists("watchlist");
+      if (!ctx.live()) return;
+      const selected = chooseList(catalog, parsed.id);
+      if (!selected) throw new Error("This watchlist no longer exists. Open W to choose the default list.");
+      const st = { ...selected, selected, list: selected.items, names: { ...DEFAULT_NAMES, ...selected.names } };
+      const command = listCommand("W", st.id);
+      ctx.setCmd(command);
+      if (parsed.args.length) {
+        const r = editWatch(st.list, parsed.args[0], parsed.args.slice(1));
         if (r.error) ctx.toast(r.error, true);
         else if (r.list !== st.list) {
+          const previous = st.list;
           st.list = r.list;
           if (r.msg.startsWith("Added") && !st.names[r.code])
             st.names[r.code] = await nameFor(r.code);
-          await saveWatch(st).catch((e) =>
-            ctx.toast(`Couldn't save the list: ${e.message}`, true),
-          );
-          ctx.toast(r.msg);
+          try { await saveWatch(st); ctx.toast(r.msg); }
+          catch (e) { st.list = previous; ctx.toast(`Couldn't save the list: ${e.message}`, true); }
         } else ctx.toast(r.msg);
-        ctx.setCmd("W");
+        ctx.setCmd(command);
       }
       if (!ctx.live()) return;
-      ctx.setTitle("Main list");
+      ctx.setTitle(selected.name);
       ctx.el.innerHTML = "";
       const form = html(
-        `<form class="wform" autocomplete="off"><input class="sec" spellcheck="false" placeholder="Add: NVDA, VOD LN, BTC, GC1 COMDTY"><button type="submit">Add</button><span class="hint">Click a row to open it.</span></form>`,
+        `<form class="wform" autocomplete="off"><input class="sec" spellcheck="false" placeholder="Add: NVDA, VOD LN, BTC, GC1 COMDTY"><button type="submit">Add</button><button type="button" data-import>Import CSV</button><span class="hint">Click a row to open it.</span></form>`,
       );
       const body = document.createElement("div");
-      ctx.el.append(form, body);
+      ctx.el.append(listManager(ctx, "watchlist", catalog, selected, id => ctx.go(listCommand("W", id))), form, body);
 
       const edit = async (op, ws) => {
         const r = editWatch(st.list, op, ws);
         if (r.error) return ctx.toast(r.error, true);
         if (r.list === st.list) return ctx.toast(r.msg);
+        const previous = st.list;
         st.list = r.list;
         if (op === "ADD" && !st.names[r.code])
           st.names[r.code] = await nameFor(r.code);
         try {
           await saveWatch(st);
         } catch (e) {
+          st.list = previous;
           return ctx.toast(`Couldn't save the list: ${e.message}`, true);
         }
         ctx.toast(r.msg);
@@ -299,6 +310,29 @@ export default [
         const ws = words(input.value);
         input.value = "";
         if (ws.length) edit("ADD", ws);
+      };
+      form.querySelector("[data-import]").onclick = () => {
+        const box = html('<div class="para"><p>CSV with a Symbol, Ticker or Security column, or one security per line. Use full codes for overseas listings (e.g. VOD LN EQUITY).</p><textarea aria-label="Watchlist CSV" style="width:100%;height:100px"></textarea><input type="file" accept=".csv,.txt"><button data-add>Import: add</button><button data-replace>Import: replace</button><button data-cancel>Cancel</button><div role="alert" data-error></div></div>');
+        form.after(box);
+        const ta = box.querySelector("textarea");
+        box.querySelector('[type="file"]').onchange = async e => { if (e.target.files?.[0]) ta.value = await e.target.files[0].text(); };
+        box.onclick = async e => {
+          if (e.target.matches("[data-cancel]")) return box.remove();
+          const replace = e.target.matches("[data-replace]");
+          if (!replace && !e.target.matches("[data-add]")) return;
+          try {
+            const codes = watchCsv(ta.value);
+            let next = replace ? [] : st.list.slice();
+            for (const code of codes) {
+              const result = editWatch(next, "ADD", words(code));
+              if (result.error) throw new Error(result.error);
+              next = result.list;
+            }
+            const previous = st.list; st.list = next;
+            try { await saveWatch(st); } catch (err) { st.list = previous; throw err; }
+            box.remove(); ctx.toast(`Imported ${codes.length} securities into ${selected.name}`); load();
+          } catch (err) { box.querySelector("[data-error]").textContent = err.message; }
+        };
       };
       body.addEventListener(
         "click",
@@ -351,7 +385,7 @@ export default [
         if (!ctx.live()) return;
         const top = ctx.el.scrollTop;
         body.innerHTML = "";
-        body.append(sect(`Main list, ${st.list.length} securities`));
+        body.append(sect(`${selected.name}, ${st.list.length} securities`));
         if (!st.list.length)
           body.append(
             html(

@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as data from "./lib/providers.js";
 import * as alerts from "./lib/alerts.js";
 import * as store from "./lib/store.js";
+import { catalog, mutateList } from "./lib/lists.js";
 import * as ptq from "./lib/ptq.js";
 import * as info from "./lib/market-info.js";
 import * as bbg from "./lib/bloomberg-fields.js";
@@ -282,6 +283,14 @@ async function handle(req, res) {
         }
       });
       return send(res, 200, results);
+    }
+    if (p === "/api/lists") {
+      if (req.method === "GET") return send(res, 200, catalog(q.kind));
+      if (req.method === "POST") {
+        const body = await readBody(req);
+        return send(res, 200, mutateList(q.kind, body));
+      }
+      return send(res, 405, { error: "Use GET or POST" });
     }
     if (p === "/api/state") {
       if (req.method === "GET") return send(res, 200, store.read("state", {}));
